@@ -1,0 +1,321 @@
+name: Dependabot enqueue
+
+# Reusable workflow (SSO-28632, SSO-28620; policy SSO-28178). Puts semver-minor
+# and semver-patch Dependabot PRs in the calling repo's merge queue once they
+# are green. One copy of the logic for every s4solutionsllc repo with a merge
+# queue; each caller pins this file by full commit SHA.
+#
+# Why an App token: an enqueue made with GITHUB_TOKEN never fires `merge_group`
+# for the queue ref (measured on Kinship #1315 and #1320), so the entry sat at
+# the head of the queue until the 60-minute check timeout. A GitHub App
+# installation token does fire it.
+#
+# Why schedule/dispatch only (caller contract, see below): a `pull_request` run
+# executes the PR's own copy of the caller, so an actions bump of
+# `create-github-app-token` (or of the shared-workflow pin) could run unread
+# code next to the App key before it merged, and the key would have to sit in
+# the Dependabot secret store. A scheduled run executes the default branch's
+# copy, never a PR's. This workflow checks nothing out and runs no PR code: PR
+# content is read through the API, as data.
+#
+# What is enqueued: a PR only when EVERY rule holds. Any read error skips that
+# PR with a ::warning::. Never enqueue on doubt.
+#   - base is `base-branch`, open, not a draft, not already queued, authored by
+#     the Dependabot bot, `mergeStateStatus == CLEAN`
+#   - every commit: author `dependabot[bot]` AND a valid signature made by
+#     GitHub (`wasSignedByGitHub`). `verified` alone accepts a human-signed
+#     commit with a spoofed author.
+#   - the head commit's `updated-dependencies` block (Dependabot's own
+#     metadata, present on single and grouped PRs) lists at least one
+#     dependency and every one is semver-minor or semver-patch
+#   - no 0.y.z minor (a 0.x minor is breaking) and no 0.0.z bump
+#   - no dependency named in `deny-dependencies` appears in the commit message,
+#     the metadata or the diff of any changed file
+#   - no changed path under `.github/`. A github-actions minor bump of
+#     `create-github-app-token`, or of a caller's own pin of this file, would
+#     otherwise auto-merge and then run next to the App key on the next sweep
+#     with no human read. Those take the normal review path.
+# The enqueue is pinned with `expectedHeadOid`, so a push after the read is
+# refused by GitHub. The token is minted after every read and only when a PR is
+# eligible; it lasts 1 h, covers the calling repo only, and has contents +
+# pull-requests write.
+#
+# Residual risk, accepted by SSO-28178: a minor/patch bump reaches the default
+# branch with no human read; the merge-queue suite is the only check. A person
+# with write access can still push a commit to a Dependabot branch through the
+# Contents API with Dependabot's author identity; GitHub signs it, so it would
+# pass the signature rule. That person can already change the branch, so it is
+# inside the write-access boundary, not a new one.
+#
+# Caller contract (no `pull_request*`, `workflow_run` or `push` trigger, no
+# `secrets: inherit`):
+#
+#   on:
+#     schedule:
+#       - cron: '*/15 * * * *'
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#   jobs:
+#     enqueue:
+#       permissions:
+#         contents: read
+#         pull-requests: read
+#         checks: read
+#         statuses: read
+#       uses: s4solutionsllc/.github/.github/workflows/dependabot-enqueue.yml@<40-char SHA> # main
+#       with:
+#         base-branch: main
+#         app-id: ${{ vars.MERGE_APP_ID }}
+#         deny-dependencies: |
+#           @supabase/supabase-js
+#       secrets:
+#         app-private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
+#
+# With `app-id` empty this workflow is a no-op, so a caller can merge before
+# the App is installed on its repo.
+
+on:
+  workflow_call:
+    inputs:
+      base-branch:
+        description: "Branch Dependabot PRs target and the merge queue guards (for example main)."
+        type: string
+        required: true
+      app-id:
+        description: "GitHub App ID (vars.MERGE_APP_ID). Empty makes the run a no-op."
+        type: string
+        required: false
+        default: ''
+      deny-dependencies:
+        description: "Newline-separated dependency names whose PRs are never enqueued."
+        type: string
+        required: false
+        default: ''
+    secrets:
+      app-private-key:
+        description: "Private key of the merge-bot GitHub App (secrets.MERGE_APP_PRIVATE_KEY)."
+        required: false
+
+permissions: {}
+
+jobs:
+  enqueue:
+    name: Enqueue eligible minor/patch Dependabot PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # GITHUB_TOKEN reads only. The enqueue mutation uses the App token. The
+    # caller's job must grant these (a called workflow cannot exceed them).
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      APP_ID: ${{ inputs.app-id }}
+      BASE_BRANCH: ${{ inputs.base-branch }}
+      DENY_DEPENDENCIES: ${{ inputs.deny-dependencies }}
+    steps:
+      - name: Select eligible PRs
+        id: select
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/eligible.tsv"
+          : > "$out"
+          owner="${GH_REPO%%/*}"
+          name="${GH_REPO##*/}"
+          echo "count=0" >> "$GITHUB_OUTPUT"
+          echo "repo-name=$name" >> "$GITHUB_OUTPUT"
+
+          if [ -z "${APP_ID:-}" ]; then
+            echo "::notice::The merge-bot GitHub App is not configured for $GH_REPO (app-id is empty; SSO-28632). Nothing to do."
+            exit 0
+          fi
+          if [ -z "${BASE_BRANCH:-}" ]; then
+            echo "::warning::base-branch is empty; skipping this sweep."
+            exit 0
+          fi
+
+          # Deny list: trim, drop blanks. An empty pattern would match everything.
+          deny=()
+          while IFS= read -r d; do
+            d="${d#"${d%%[![:space:]]*}"}"; d="${d%"${d##*[![:space:]]}"}"
+            [ -n "$d" ] && deny+=("$d")
+          done <<<"${DENY_DEPENDENCIES:-}"
+
+          # Open PRs on the base branch authored by the Dependabot bot, not
+          # drafts, not already queued. GraphQL reports the bot login without
+          # "[bot]". The branch is a variable, never part of the query text.
+          candidates=$(gh api graphql --paginate -F owner="$owner" -F name="$name" -f base="$BASE_BRANCH" -f query='
+            query($owner: String!, $name: String!, $base: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                pullRequests(states: OPEN, baseRefName: $base, first: 50, after: $endCursor) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { id number isDraft isInMergeQueue headRefOid mergeStateStatus author { __typename login } }
+                }
+              }
+            }' --jq '.data.repository.pullRequests.nodes[]
+                     | select(.author.__typename == "Bot" and .author.login == "dependabot"
+                              and .isDraft == false and .isInMergeQueue == false)
+                     | [.number, .id, .headRefOid, .mergeStateStatus] | @tsv') || {
+            echo "::warning::Could not list open pull requests; skipping this sweep."
+            exit 0
+          }
+
+          skip() {
+            echo "::notice::#$1 skipped: $2"
+            echo "- #$1 skipped: $2" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          while IFS=$'\t' read -r num node head state; do
+            [ -n "$num" ] || continue
+
+            if [ "$state" != "CLEAN" ]; then
+              skip "$num" "mergeStateStatus is $state, not CLEAN (required checks not green yet, or still computing)."
+              continue
+            fi
+
+            # Commits through GraphQL: it exposes the signature, which the
+            # REST commit object does not.
+            pr=$(gh api graphql -F owner="$owner" -F name="$name" -F n="$num" -f query='
+              query($owner: String!, $name: String!, $n: Int!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $n) {
+                    headRefOid
+                    commits(first: 100) {
+                      totalCount
+                      nodes { commit { oid message author { user { login } } signature { isValid wasSignedByGitHub } } }
+                    }
+                  }
+                }
+              }' --jq '.data.repository.pullRequest') || { echo "::warning::#$num skipped: could not read its commits."; continue; }
+
+            total=$(jq -r '.commits.totalCount // 0' <<<"$pr")
+            if [ "$total" -eq 0 ] || [ "$total" -gt 100 ]; then
+              skip "$num" "commit count is $total (expected 1 to 100)."; continue
+            fi
+            if ! jq -e 'all(.commits.nodes[].commit;
+                  .author.user.login == "dependabot[bot]"
+                  and .signature.isValid == true
+                  and .signature.wasSignedByGitHub == true)' <<<"$pr" >/dev/null; then
+              skip "$num" "a commit is not authored by dependabot[bot] or not validly signed by GitHub."; continue
+            fi
+            # The two reads must agree on the head.
+            if [ "$(jq -r '.headRefOid' <<<"$pr")" != "$head" ] \
+               || [ "$(jq -r '.commits.nodes[-1].commit.oid' <<<"$pr")" != "$head" ]; then
+              skip "$num" "head moved between reads; will retry next sweep."; continue
+            fi
+            msg=$(jq -r '.commits.nodes[-1].commit.message' <<<"$pr")
+
+            # Dependabot's own metadata block: one record per dependency.
+            #   - dependency-name: x / dependency-version: y / update-type: z
+            deps=$(awk '
+              /^updated-dependencies:[[:space:]]*$/ { inblk = 1; next }
+              inblk && /^\.\.\.[[:space:]]*$/       { exit }
+              !inblk                                { next }
+              /^- dependency-name:/ {
+                if (n) print name "\t" ver "\t" typ
+                n++; name = $0; sub(/^- dependency-name:[[:space:]]*/, "", name); gsub(/"/, "", name); ver = ""; typ = ""; next
+              }
+              /^[[:space:]]+dependency-version:/ { ver = $0; sub(/^[[:space:]]+dependency-version:[[:space:]]*/, "", ver); gsub(/"/, "", ver); next }
+              /^[[:space:]]+update-type:/        { typ = $0; sub(/^[[:space:]]+update-type:[[:space:]]*/, "", typ); sub(/[[:space:]]+$/, "", typ); next }
+              END { if (n) print name "\t" ver "\t" typ }
+            ' <<<"$msg")
+            if [ -z "$deps" ]; then
+              skip "$num" "no updated-dependencies metadata in the head commit message."; continue
+            fi
+
+            reason=""
+            while IFS=$'\t' read -r dname dver dtype; do
+              if [ -z "$dname" ] || [ -z "$dver" ] || [ -z "$dtype" ]; then
+                reason="incomplete metadata record (${dname:-?})."; break
+              fi
+              case "$dtype" in
+                version-update:semver-minor)
+                  case "$dver" in
+                    0.*) reason="0.x minor bump is breaking ($dname -> $dver)."; break ;;
+                  esac ;;
+                version-update:semver-patch)
+                  case "$dver" in
+                    0.0.*) reason="0.0.z bump is breaking ($dname -> $dver)."; break ;;
+                  esac ;;
+                *) reason="$dname is $dtype, not semver-minor or semver-patch."; break ;;
+              esac
+              for d in "${deny[@]+"${deny[@]}"}"; do
+                if [ "$dname" = "$d" ]; then reason="$dname is on the deny list."; break 2; fi
+              done
+            done <<<"$deps"
+            if [ -n "$reason" ]; then skip "$num" "$reason"; continue; fi
+
+            # Changed files, as data. Paths under .github/ never auto-enqueue.
+            if ! files=$(gh api --paginate "repos/$GH_REPO/pulls/$num/files" | jq -s 'add // []'); then
+              echo "::warning::#$num skipped: could not read its changed files."; continue
+            fi
+            nfiles=$(jq 'length' <<<"$files")
+            if [ "$nfiles" -eq 0 ] || [ "$nfiles" -ge 3000 ]; then
+              skip "$num" "changed-file count is $nfiles (the file list is empty or may be truncated)."; continue
+            fi
+            if jq -e 'any(.[]; (.filename | startswith(".github/")) or ((.previous_filename // "") | startswith(".github/")))' <<<"$files" >/dev/null; then
+              skip "$num" "changes a path under .github/ (needs a human read)."; continue
+            fi
+
+            # Deny list against the commit message and every changed diff. A
+            # changed file with no readable patch cannot be vouched for.
+            if [ "${#deny[@]}" -gt 0 ]; then
+              if jq -e 'any(.[]; .patch == null and .changes > 0)' <<<"$files" >/dev/null; then
+                skip "$num" "a changed file has no readable diff, so the deny list cannot be checked."; continue
+              fi
+              hit=""
+              for d in "${deny[@]}"; do
+                if grep -qF -- "$d" <<<"$msg" || jq -e --arg d "$d" 'any(.[]; (.patch // "") | contains($d))' <<<"$files" >/dev/null; then
+                  hit="$d"; break
+                fi
+              done
+              if [ -n "$hit" ]; then skip "$num" "touches $hit (deny list)."; continue; fi
+            fi
+
+            printf '%s\t%s\t%s\n' "$num" "$node" "$head" >> "$out"
+            echo "::notice::#$num eligible at ${head:0:12}."
+            echo "- #$num eligible at ${head:0:12}" >> "$GITHUB_STEP_SUMMARY"
+          done <<<"$candidates"
+
+          echo "count=$(grep -c . "$out" || true)" >> "$GITHUB_OUTPUT"
+
+      # Minted only now, after every read, and only if a PR is eligible. The
+      # token is scoped to the calling repository.
+      - name: Mint merge-bot token
+        id: app-token
+        if: steps.select.outputs.count != '0'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.select.outputs.repo-name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Enqueue in the merge queue
+        if: steps.select.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -uo pipefail
+          rc=0
+          while IFS=$'\t' read -r num node head; do
+            [ -n "$num" ] || continue
+            if res=$(gh api graphql -f id="$node" -f sha="$head" -f query='
+              mutation($id: ID!, $sha: GitObjectID!) {
+                enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
+                  mergeQueueEntry { position }
+                }
+              }' --jq '.data.enqueuePullRequest.mergeQueueEntry.position'); then
+              echo "#$num enqueued at position $res."
+            else
+              echo "::warning::#$num: enqueue refused (head moved, checks regressed, or queue rejected it)."
+              rc=1
+            fi
+          done < "$RUNNER_TEMP/eligible.tsv"
+          exit "$rc"
