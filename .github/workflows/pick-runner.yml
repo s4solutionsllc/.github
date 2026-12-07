@@ -11,9 +11,7 @@ name: Pick self-hosted runner
 # lands on the picked box, so a box is only picked when it has at least
 # `jobs` idle runners. Pass `jobs` = the number of jobs that use the
 # output. When no box has room for all of them, the run goes to the x64
-# fleet labels so its jobs spread across every x64 box. BB8 was
-# retired from CI on 2026-09-28; `bb8_eligible` is kept as a deprecated
-# no-op input so existing callers that still pass it don't fail validation.
+# fleet labels so its jobs spread across every x64 box.
 #
 # Outputs:
 #   labels       JSON array for `runs-on: ${{ fromJSON(needs.pick.outputs.labels) }}`.
@@ -66,11 +64,6 @@ on:
         required: false
         type: number
         default: 1
-      bb8_eligible:
-        description: "Deprecated no-op — BB8 was retired from CI on 2026-09-28"
-        required: false
-        type: boolean
-        default: true
     secrets:
       runners_token:
         description: "PAT with org-level 'Self-hosted runners: Read-only' permission"
