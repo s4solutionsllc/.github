@@ -98,7 +98,11 @@ jobs:
           ARM64_OK: ${{ inputs.arm64_ok }}
           JOBS: ${{ inputs.jobs }}
         with:
-          github-token: ${{ secrets.runners_token }}
+          # Dependabot-triggered runs get no Actions secrets, so runners_token
+          # is empty there. Fall back to GITHUB_TOKEN: it can't list org
+          # runners, so the catch below routes the job to the x64 fleet
+          # instead of failing the pick and skipping the whole caller CI.
+          github-token: ${{ secrets.runners_token || github.token }}
           script: |
             const X64 = ['self-hosted', 'linux', 'x64']
             const pools = [
