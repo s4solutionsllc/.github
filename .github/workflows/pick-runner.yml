@@ -1,11 +1,15 @@
 name: Pick self-hosted runner
 
 # Reusable workflow: picks a self-hosted runner by the org's priority order,
-# R2D2 > Kamino-Linux > Coruscant, skipping runners that are offline/busy.
+# Coruscant > Kamino-Linux > R2D2, skipping runners that are offline/busy.
+#
+# Coruscant leads since its 2026-11-24 upgrade (Ryzen 9 5900XT): it runs the
+# same jobs ~2x faster than R2D2 and no longer saturates. Kamino-Linux is also
+# faster than R2D2 (Kinship Build 146s vs 218s), so R2D2 is last.
 #
 # Kamino-Linux is the arm64 Linux VM on Kamino. A caller opts into it with
 # `arm64_ok: true` once its job has passed a run on the Kamino-Linux label;
-# without that input the order is R2D2 > Coruscant (x64 only).
+# without that input the order is Coruscant > R2D2 (x64 only).
 #
 # The pick is made once per calling workflow and every job that uses it
 # lands on the picked box, so a box is only picked when it has at least
@@ -19,7 +23,7 @@ name: Pick self-hosted runner
 #                fleet's state is unreadable) → the x64 fleet,
 #                ["self-hosted","linux","x64"], so the job queues on the first
 #                x64 runner to free up and never spends hosted minutes.
-#   runner_label Legacy single label (R2D2 or Coruscant only) for callers that
+#   runner_label Legacy single label (Coruscant or R2D2 only) for callers that
 #                still write `[self-hosted, linux, x64, "<label>"]`. Never
 #                Kamino-Linux, which is not x64.
 #
@@ -55,7 +59,7 @@ on:
   workflow_call:
     inputs:
       arm64_ok:
-        description: "Allow the arm64 Kamino-Linux pool (between R2D2 and Coruscant). Set only after the job has passed on Kamino-Linux."
+        description: "Allow the arm64 Kamino-Linux pool (between Coruscant and R2D2). Set only after the job has passed on Kamino-Linux."
         required: false
         type: boolean
         default: false
@@ -73,7 +77,7 @@ on:
         description: "JSON array of runner labels for runs-on via fromJSON()"
         value: ${{ jobs.pick.outputs.labels }}
       runner_label:
-        description: "Legacy: R2D2 or Coruscant, for callers that prefix [self-hosted, linux, x64]"
+        description: "Legacy: Coruscant or R2D2, for callers that prefix [self-hosted, linux, x64]"
         value: ${{ jobs.pick.outputs.runner_label }}
 
 jobs:
@@ -98,9 +102,9 @@ jobs:
           script: |
             const X64 = ['self-hosted', 'linux', 'x64']
             const pools = [
-              { name: 'R2D2', labels: [...X64, 'R2D2'], x64: true },
-              { name: 'Kamino-Linux', labels: ['self-hosted', 'linux', 'arm64', 'Kamino-Linux'], x64: false },
               { name: 'Coruscant', labels: [...X64, 'Coruscant'], x64: true },
+              { name: 'Kamino-Linux', labels: ['self-hosted', 'linux', 'arm64', 'Kamino-Linux'], x64: false },
+              { name: 'R2D2', labels: [...X64, 'R2D2'], x64: true },
             ].filter(p => p.x64 || process.env.ARM64_OK === 'true')
 
             const finish = (labels, legacy, why) => {
@@ -118,7 +122,7 @@ jobs:
               })
               runners = data.runners
             } catch (e) {
-              return finish(X64, 'R2D2', `runner list unreadable (${e.message}); queuing on the x64 fleet`)
+              return finish(X64, 'Coruscant', `runner list unreadable (${e.message}); queuing on the x64 fleet`)
             }
 
             const norm = (s) => s.toLowerCase()
@@ -129,8 +133,8 @@ jobs:
 
             const pool = pools.find(p => idle(p.name) >= need)
             if (pool) {
-              return finish(pool.labels, pool.x64 ? pool.name : 'R2D2',
+              return finish(pool.labels, pool.x64 ? pool.name : 'Coruscant',
                 `${idle(pool.name)} idle on '${pool.name}' for ${need} job(s)`)
             }
             const counts = pools.map(p => `${p.name}=${idle(p.name)}`).join(', ')
-            return finish(X64, 'R2D2', `no box has ${need} idle (${counts}); spreading over the x64 fleet`)
+            return finish(X64, 'Coruscant', `no box has ${need} idle (${counts}); spreading over the x64 fleet`)
