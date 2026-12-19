@@ -41,7 +41,7 @@ name: Dependabot enqueue
 #     (latest removal reason `failed_checks` later than the head commit): a
 #     Dependabot rebase or recreate makes it eligible again (ADR 222)
 #   - no dependency named in `deny-dependencies` appears in the commit message,
-#     the metadata or the diff of any changed file
+#     the metadata or the changed lines of any diff
 #   - no changed path under `.github/`. A github-actions minor bump of
 #     `create-github-app-token`, or of a caller's own pin of this file, would
 #     otherwise auto-merge and then run next to the App key on the next sweep
@@ -334,15 +334,17 @@ jobs:
               skip "$num" "changes a path under .github/ (needs a human read)."; continue
             fi
 
-            # Deny list against the commit message and every changed diff. A
-            # changed file with no readable patch cannot be vouched for.
+            # Deny list against the commit message and the CHANGED lines of every
+            # diff (+/- lines only; context lines are not changes, so an unchanged
+            # pin next to an edit is no hit, SSO-28632 ADR 224). A changed file
+            # with no readable patch cannot be vouched for.
             if [ "${#deny[@]}" -gt 0 ]; then
               if jq -e 'any(.[]; .patch == null and .changes > 0)' <<<"$files" >/dev/null; then
                 skip "$num" "a changed file has no readable diff, so the deny list cannot be checked."; continue
               fi
               hit=""
               for d in "${deny[@]}"; do
-                if grep -qF -- "$d" <<<"$msg" || jq -e --arg d "$d" 'any(.[]; (.patch // "") | contains($d))' <<<"$files" >/dev/null; then
+                if grep -qF -- "$d" <<<"$msg" || jq -e --arg d "$d" 'any(.[]; (.patch // "") | split("\n") | any(.[]; (startswith("+") or startswith("-")) and (startswith("+++")|not) and (startswith("---")|not) and contains($d)))' <<<"$files" >/dev/null; then
                   hit="$d"; break
                 fi
               done
