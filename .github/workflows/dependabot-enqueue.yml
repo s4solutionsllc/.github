@@ -37,6 +37,9 @@ name: Dependabot enqueue
 #     metadata, present on single and grouped PRs) lists at least one
 #     dependency and every one is semver-minor or semver-patch
 #   - no 0.y.z minor (a 0.x minor is breaking) and no 0.0.z bump
+#   - the merge queue has not already removed it for failed checks at this head
+#     (latest removal reason `failed_checks` later than the head commit): a
+#     Dependabot rebase or recreate makes it eligible again (ADR 222)
 #   - no dependency named in `deny-dependencies` appears in the commit message,
 #     the metadata or the diff of any changed file
 #   - no changed path under `.github/`. A github-actions minor bump of
@@ -232,9 +235,12 @@ jobs:
                 repository(owner: $owner, name: $name) {
                   pullRequest(number: $n) {
                     headRefOid
+                    timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                      nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } }
+                    }
                     commits(first: 100) {
                       totalCount
-                      nodes { commit { oid message author { user { login } } signature { isValid wasSignedByGitHub } } }
+                      nodes { commit { oid message committedDate author { user { login } } signature { isValid wasSignedByGitHub } } }
                     }
                   }
                 }
@@ -256,6 +262,25 @@ jobs:
               skip "$num" "head moved between reads; will retry next sweep."; continue
             fi
             msg=$(jq -r '.commits.nodes[-1].commit.message' <<<"$pr")
+
+            # Eject-loop guard (SSO-28632, ADR 222): a head the merge queue
+            # already removed for failed checks fails again the same way, and
+            # each pass holds the queue head. Skip until a newer head commit
+            # (a Dependabot rebase or recreate) exists. Timestamps are
+            # ISO-8601 UTC, so string order is time order.
+            if ! jq -e '(.timelineItems.nodes | type) == "array"' <<<"$pr" >/dev/null; then
+              echo "::warning::#$num skipped: could not read its merge-queue history."; continue
+            fi
+            removed_at=$(jq -r '[.timelineItems.nodes[] | select((.reason // "" | ascii_downcase) == "failed_checks") | .createdAt] | last // ""' <<<"$pr")
+            head_at=$(jq -r '.commits.nodes[-1].commit.committedDate // ""' <<<"$pr")
+            if [ -n "$removed_at" ]; then
+              if [ -z "$head_at" ]; then
+                echo "::warning::#$num skipped: could not read the head commit date."; continue
+              fi
+              if [[ "$removed_at" > "$head_at" ]]; then
+                skip "$num" "the merge queue removed it for failed checks at $removed_at and head ${head:0:12} (committed $head_at) has not changed since."; continue
+              fi
+            fi
 
             # Dependabot's own metadata block: one record per dependency.
             #   - dependency-name: x / dependency-version: y / update-type: z
