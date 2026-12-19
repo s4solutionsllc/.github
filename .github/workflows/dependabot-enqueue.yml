@@ -21,7 +21,15 @@ name: Dependabot enqueue
 # What is enqueued: a PR only when EVERY rule holds. Any read error skips that
 # PR with a ::warning::. Never enqueue on doubt.
 #   - base is `base-branch`, open, not a draft, not already queued, authored by
-#     the Dependabot bot, `mergeStateStatus == CLEAN`
+#     the Dependabot bot
+#   - `mergeStateStatus` is CLEAN, or BEHIND / UNSTABLE with every required
+#     context of the base branch present and passing on the head commit
+#     (success, skipped or neutral). Under a strict up-to-date rule a Dependabot
+#     PR reads BEHIND or UNSTABLE as soon as the base moves, and Dependabot
+#     only rebases on conflicts, so waiting for CLEAN can wait forever. The
+#     merge queue re-runs every required check on the queue ref (base plus the
+#     PR) before merging, so this does not skip an up-to-date check
+#     (SSO-28632). BLOCKED, DIRTY, UNKNOWN, DRAFT and HAS_HOOKS still skip.
 #   - every commit: author `dependabot[bot]` AND a valid signature made by
 #     GitHub (`wasSignedByGitHub`). `verified` alone accepts a human-signed
 #     commit with a spoofed author.
@@ -172,10 +180,50 @@ jobs:
           while IFS=$'\t' read -r num node head state; do
             [ -n "$num" ] || continue
 
-            if [ "$state" != "CLEAN" ]; then
-              skip "$num" "mergeStateStatus is $state, not CLEAN (required checks not green yet, or still computing)."
-              continue
-            fi
+            nonreq=""
+            case "$state" in
+              CLEAN) ;;
+              BEHIND|UNSTABLE)
+                # Strict up-to-date rules keep a Dependabot PR out of CLEAN
+                # once the base moves. Accept it only when every required
+                # context passed on this head; the merge queue re-runs them on
+                # the queue ref. Any read error or doubt skips.
+                if [ -z "${req_json:-}" ]; then
+                  if ! req_json=$(gh api "repos/$GH_REPO/rules/branches/$BASE_BRANCH" \
+                        --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique'); then
+                    echo "::warning::#$num skipped: could not read the required checks of $BASE_BRANCH."; req_json=""; continue
+                  fi
+                fi
+                if [ "$(jq 'length' <<<"$req_json")" -eq 0 ]; then
+                  skip "$num" "mergeStateStatus is $state and $BASE_BRANCH lists no required checks to verify."; continue
+                fi
+                if ! runs=$(gh api --paginate "repos/$GH_REPO/commits/$head/check-runs?per_page=100" \
+                      --jq '.check_runs[] | {name, status, conclusion}' | jq -s '.'); then
+                  echo "::warning::#$num skipped: could not read check runs for ${head:0:12}."; continue
+                fi
+                if ! stats=$(gh api "repos/$GH_REPO/commits/$head/status?per_page=100" \
+                      --jq '[.statuses[] | {name: .context, state}]'); then
+                  echo "::warning::#$num skipped: could not read commit statuses for ${head:0:12}."; continue
+                fi
+                verdict=$(jq -n --argjson req "$req_json" --argjson runs "$runs" --argjson stats "$stats" '
+                  (($runs | map({name, pass: (.status == "completed" and (.conclusion | IN("success", "skipped", "neutral")))}))
+                   + ($stats | map({name, pass: (.state == "success")}))) as $all
+                  | { bad: [ $req[] as $x
+                             | ($all | map(select(.name == $x))) as $m
+                             | select(($m | length) == 0 or ($m | any(.pass | not)))
+                             | $x ],
+                      other: (([ $all[] | select(.pass | not) | .name ] | unique) - $req) }') \
+                  || { echo "::warning::#$num skipped: could not evaluate required checks."; continue; }
+                bad=$(jq -r '.bad | join(", ")' <<<"$verdict")
+                if [ -n "$bad" ]; then
+                  skip "$num" "mergeStateStatus is $state and required checks are missing or not passing on ${head:0:12}: $bad."; continue
+                fi
+                if [ "$state" = "UNSTABLE" ]; then nonreq=$(jq -r '.other | join(", ")' <<<"$verdict"); fi
+                ;;
+              *)
+                skip "$num" "mergeStateStatus is $state (not CLEAN, BEHIND or UNSTABLE: required checks not green, conflicts, or still computing)."
+                continue ;;
+            esac
 
             # Commits through GraphQL: it exposes the signature, which the
             # REST commit object does not.
@@ -277,8 +325,10 @@ jobs:
             fi
 
             printf '%s\t%s\t%s\n' "$num" "$node" "$head" >> "$out"
-            echo "::notice::#$num eligible at ${head:0:12}."
-            echo "- #$num eligible at ${head:0:12}" >> "$GITHUB_STEP_SUMMARY"
+            note="#$num eligible at ${head:0:12} (mergeStateStatus $state)"
+            [ -n "$nonreq" ] && note="$note; non-required checks not passing: $nonreq"
+            echo "::notice::$note."
+            echo "- $note" >> "$GITHUB_STEP_SUMMARY"
           done <<<"$candidates"
 
           echo "count=$(grep -c . "$out" || true)" >> "$GITHUB_OUTPUT"
